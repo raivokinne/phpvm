@@ -1,478 +1,243 @@
 #!/usr/bin/env php
 <?php
-enum PackageManagers
+
+enum PackageManager
 {
-    case Brew;
-    case Dnf;
     case Apt;
+    case Dnf;
+    case Brew;
     case Pacman;
 }
 
-class PHPVM
+final class PHPVM
 {
-    private string $homeDir;
+    private string $home;
     private string $versionsDir;
-    private string $buildDir;
+    private string $currentLink;
 
     public function __construct()
     {
-        $this->homeDir = getenv("HOME") . "/.phpvm";
-        $this->versionsDir = $this->homeDir . "/versions";
-        $this->buildDir = $this->homeDir . "/build";
-        $this->ensureDirectories();
+        $this->home = getenv('HOME') . '/.phpvm';
+        $this->versionsDir = $this->home . '/versions';
+        $this->currentLink = $this->home . '/current';
+
+        $this->ensureDirs();
     }
 
-    private function ensureDirectories(): void
+    private function ensureDirs(): void
     {
-        foreach (
-            [$this->homeDir, $this->versionsDir, $this->buildDir]
-            as $dir
-        ) {
+        foreach ([$this->home, $this->versionsDir] as $dir) {
             if (!is_dir($dir)) {
                 mkdir($dir, 0755, true);
             }
         }
     }
-
     /**
-     * @param array<int,mixed> $args
+     * @param array<int,mixed> $argv
      */
-    public function run(array $args): void
+    public function run(array $argv): void
     {
-        array_shift($args);
+        array_shift($argv);
+        $cmd = $argv[0] ?? 'help';
+        $arg = $argv[1] ?? null;
 
-        if (empty($args)) {
-            $this->showHelp();
-            return;
-        }
-
-        $command = $args[0];
-        switch ($command) {
-            case "help":
-            case "--help":
-            case "-h":
-                $this->showHelp();
-                break;
-            case "list":
-            case "ls":
-                $this->listVersions();
-                break;
-            case "list-remote":
-            case "ls-remote":
-                $this->listRemoteVersions();
-                break;
-            case "install":
-                $version = $args[1] ?? null;
-                $this->install($version);
-                break;
-            case "uninstall":
-            case "remove":
-                $version = $args[1] ?? null;
-                $this->uninstall($version);
-                break;
-            case "use":
-                $version = $args[1] ?? null;
-                $this->useVersion($version);
-                break;
-            case "current":
-                $this->showCurrent();
-                break;
-            case "which":
-                $this->showWhich();
-                break;
-            default:
-                echo "Unknown command: $command\n";
-                $this->showHelp();
-        }
+        match ($cmd) {
+            'help', '-h', '--help' => $this->help(),
+            'list', 'ls'          => $this->list(),
+            'install'             => $this->install($arg),
+            'use'                 => $this->use($arg),
+            'current'             => $this->current(),
+            'which'               => $this->which(),
+            default               => $this->unknown($cmd),
+        };
     }
 
-    private function showHelp(): void
+    private function help(): void
     {
-        echo "PHP Version Manager\n";
-        echo "Usage: phpvm <command> [options]\n\n";
-        echo "Commands:\n";
-        echo "  help               Show this help message\n";
-        echo "  list, ls           List installed PHP versions\n";
-        echo "  list-remote        List available PHP versions for download\n";
-        echo "  install <ver>      Install a PHP version (e.g., 8.3.0)\n";
-        echo "  uninstall <ver>    Uninstall a PHP version\n";
-        echo "  use <ver>          Switch to a PHP version\n";
-        echo "  current            Show currently active PHP version\n";
-        echo "  which              Show path to current PHP binary\n";
+        echo <<<TXT
+PHPVM – system PHP version switcher
+
+Commands:
+  help                Show help
+  list, ls            List registered PHP versions
+  install <X.Y>       Register system PHP version (ex: 8.3)
+  use <X.Y>           Switch active PHP
+  current             Show active PHP version
+  which               Show active php binary path
+
+Add to shell:
+  export PATH="\$HOME/.phpvm/current/bin:\$PATH"
+
+TXT;
     }
 
-    private function listVersions(): void
+    private function unknown(string $cmd): void
+    {
+        echo "Unknown command: $cmd\n";
+        $this->help();
+    }
+
+    private function list(): void
     {
         echo "Installed PHP versions:\n";
-        $versions = glob($this->versionsDir . "/*", GLOB_ONLYDIR);
 
-        if (empty($versions)) {
-            echo "  No versions installed\n";
+        $dirs = glob($this->versionsDir . '/*', GLOB_ONLYDIR);
+        if (!$dirs) {
+            echo "  none\n";
             return;
         }
 
-        $currentLink = $this->homeDir . "/current";
-        $current = is_link($currentLink)
-            ? basename(readlink($currentLink))
+        $current = is_link($this->currentLink)
+            ? basename(readlink($this->currentLink))
             : null;
 
-        foreach ($versions as $versionDir) {
-            $version = basename($versionDir);
-            $marker = $version === $current ? " *" : "  ";
-            echo "$marker $version";
-            if ($version === $current) {
+        foreach ($dirs as $dir) {
+            $v = basename($dir);
+            $mark = $v === $current ? '*' : ' ';
+            echo " $mark $v";
+            if ($v === $current) {
                 echo " (current)";
             }
             echo "\n";
         }
     }
 
-    private function listRemoteVersions(): void
+    private function install(?string $version): void
     {
-        echo "Fetching available PHP versions...\n";
-
-        $url = "https://www.php.net/releases/index.php?json&max=20";
-        $json = @file_get_contents($url);
-
-        if ($json === false) {
-            echo "Error: Failed to fetch remote versions\n";
-            echo "Try checking https://www.php.net/downloads manually\n";
+        if (!$version || !preg_match('/^\d+\.\d+$/', $version)) {
+            echo "Usage: phpvm install X.Y\n";
             return;
         }
 
-        $data = json_decode($json, true);
-        if (!$data) {
-            echo "Error: Failed to parse version data\n";
+        $phpBin = $this->findSystemPhp($version);
+        if (!$phpBin) {
+            echo "PHP $version not found on system\n";
+            echo "Install it using your package manager first\n";
+            $this->suggestInstallCommands($version);
             return;
         }
 
-        echo "\nRecent stable PHP versions:\n";
-        foreach ($data as $major => $info) {
-            if (isset($info["version"])) {
-                echo "  {$info["version"]}";
-                if (isset($info["date"])) {
-                    echo " (released: {$info["date"]})";
-                }
-                echo "\n";
-            }
+        $dir = "{$this->versionsDir}/$version/bin";
+        if (!is_dir($dir)) {
+            mkdir($dir, 0755, true);
         }
-        echo "\nFor more versions, visit: https://www.php.net/downloads\n";
+
+        $target = "$dir/php";
+        if (!file_exists($target)) {
+            symlink($phpBin, $target);
+        }
+
+        echo "Registered PHP $version → $phpBin\n";
     }
 
-    /**
-     * @param mixed $version
-     */
-    private function install($version): void
+    private function use(?string $version): void
     {
         if (!$version) {
-            echo "Error: Please specify a version to install\n";
-            echo "Usage: phpvm install <version>\n";
-            echo "Example: phpvm install 8.3.0\n";
+            echo "Usage: phpvm use X.Y\n";
             return;
         }
 
-        if (!preg_match('/^\d+\.\d+\.\d+$/', $version)) {
-            echo "Error: Invalid version format. Use format: X.Y.Z (e.g., 8.3.0)\n";
+        $dir = "{$this->versionsDir}/$version";
+        if (!is_dir($dir)) {
+            echo "PHP $version not registered\n";
             return;
         }
 
-        $versionDir = $this->versionsDir . "/" . $version;
-
-        if (is_dir($versionDir)) {
-            echo "PHP $version is already installed\n";
-            return;
+        if (is_link($this->currentLink) || file_exists($this->currentLink)) {
+            unlink($this->currentLink);
         }
 
-        echo "Installing PHP $version...\n";
-
-        $packageManager = $this->detectPackageManager();
-        if (!$packageManager) {
-            echo "Warning: Could not detect package manager. Please ensure build dependencies are installed.\n";
-        } else {
-            $this->checkDependencies($packageManager);
-        }
-
-        $tarballUrl = "https://www.php.net/distributions/php-{$version}.tar.gz";
-        $tarballPath = $this->buildDir . "/php-{$version}.tar.gz";
-        $extractDir = $this->buildDir . "/php-{$version}";
-
-        echo "Downloading PHP $version...\n";
-        if (!$this->downloadFile($tarballUrl, $tarballPath)) {
-            echo "Error: Failed to download PHP $version\n";
-            echo "URL attempted: $tarballUrl\n";
-            return;
-        }
-
-        echo "Extracting source...\n";
-        if (!$this->extractTarball($tarballPath, $this->buildDir)) {
-            echo "Error: Failed to extract tarball\n";
-            return;
-        }
-
-        echo "Compiling PHP $version (this may take several minutes)...\n";
-        if (!$this->compilePHP($extractDir, $versionDir)) {
-            echo "Error: Failed to compile PHP $version\n";
-            return;
-        }
-
-        echo "Cleaning up build files...\n";
-        $this->executeCommand("rm -rf " . escapeshellarg($extractDir));
-        $this->executeCommand("rm -f " . escapeshellarg($tarballPath));
-
-        echo "Successfully installed PHP $version\n";
-        echo "Run 'phpvm use $version' to activate it\n";
-    }
-
-    /**
-     * @param mixed $version
-     */
-    private function uninstall($version): void
-    {
-        if (!$version) {
-            echo "Error: Please specify a version to uninstall\n";
-            echo "Usage: phpvm uninstall <version>\n";
-            return;
-        }
-
-        $versionDir = $this->versionsDir . "/" . $version;
-
-        if (!is_dir($versionDir)) {
-            echo "Error: PHP $version is not installed\n";
-            return;
-        }
-
-        $currentLink = $this->homeDir . "/current";
-        $current = is_link($currentLink)
-            ? basename(readlink($currentLink))
-            : null;
-
-        if ($version === $current) {
-            echo "Warning: Cannot uninstall currently active version\n";
-            echo "Switch to another version first using: phpvm use <version>\n";
-            return;
-        }
-
-        echo "Uninstalling PHP $version...\n";
-        $this->executeCommand("rm -rf " . escapeshellarg($versionDir));
-        echo "Successfully uninstalled PHP $version\n";
-    }
-
-    /**
-     * @param mixed $version
-     */
-    private function useVersion($version): void
-    {
-        if (!$version) {
-            echo "Error: Please specify a version to use\n";
-            echo "Usage: phpvm use <version>\n";
-            return;
-        }
-
-        $versionDir = $this->versionsDir . "/" . $version;
-        $currentLink = $this->homeDir . "/current";
-
-        if (!is_dir($versionDir)) {
-            echo "Error: PHP $version is not installed\n";
-            echo "Run 'phpvm list' to see installed versions\n";
-            echo "Run 'phpvm install $version' to install it\n";
-            return;
-        }
-
-        if (is_link($currentLink) || file_exists($currentLink)) {
-            unlink($currentLink);
-        }
-
-        if (!symlink($versionDir, $currentLink)) {
-            echo "Error: Failed to switch PHP version\n";
-            return;
-        }
-
+        symlink($dir, $this->currentLink);
         echo "Now using PHP $version\n";
-        echo "\nTo complete the setup, add this to your shell profile (~/.bashrc or ~/.zshrc):\n";
-        echo "  export PATH=\"\$HOME/.phpvm/current/bin:\$PATH\"\n";
-        echo "\nThen restart your shell or run: source ~/.bashrc (or ~/.zshrc)\n";
     }
 
-    private function showCurrent(): void
+    private function current(): void
     {
-        $currentLink = $this->homeDir . "/current";
-
-        if (!is_link($currentLink)) {
-            echo "No PHP version is currently active\n";
-            echo "Run 'phpvm use <version>' to activate a version\n";
+        if (!is_link($this->currentLink)) {
+            echo "No active PHP version\n";
             return;
         }
 
-        $version = basename(readlink($currentLink));
-        $phpBin = $currentLink . "/bin/php";
+        $v = basename(readlink($this->currentLink));
+        echo "Current PHP: $v\n";
 
-        echo "Current PHP version: $version\n";
-
-        if (file_exists($phpBin)) {
-            $output = [];
-            exec(escapeshellarg($phpBin) . " --version 2>&1", $output);
-            if (!empty($output)) {
-                echo $output[0] . "\n";
-            }
+        $php = $this->currentLink . '/bin/php';
+        if (file_exists($php)) {
+            passthru("$php --version | head -n 1");
         }
     }
 
-    private function showWhich(): void
+    private function which(): void
     {
-        $currentLink = $this->homeDir . "/current";
-
-        if (!is_link($currentLink)) {
-            echo "No PHP version is currently active\n";
-            return;
-        }
-
-        $phpBin = $currentLink . "/bin/php";
-
-        if (file_exists($phpBin)) {
-            echo realpath($phpBin) . "\n";
+        $php = $this->currentLink . '/bin/php';
+        if (file_exists($php)) {
+            echo realpath($php) . "\n";
         } else {
-            echo "Error: PHP binary not found\n";
+            echo "No active PHP\n";
         }
     }
 
-    private function detectPackageManager(): ?PackageManagers
+    private function findSystemPhp(string $version): ?string
     {
-        $managers = [
-            "brew" => PackageManagers::Brew,
-            "dnf" => PackageManagers::Dnf,
-            "apt-get" => PackageManagers::Apt,
-            "pacman" => PackageManagers::Pacman,
+        $candidates = [
+            "php$version",
+            "php" . str_replace('.', '', $version),
+            "php",
         ];
 
-        foreach ($managers as $cmd => $manager) {
-            if ($this->commandExists($cmd)) {
-                return $manager;
+        foreach ($candidates as $bin) {
+            $path = shell_exec("command -v $bin 2>/dev/null");
+            if ($path !== null) {
+                $path = trim($path);
+                if ($path && $this->matchesVersion($path, $version)) {
+                    return $path;
+                }
+            }
+        }
+
+        $brewPaths = [
+            "/opt/homebrew/opt/php@$version/bin/php",
+            "/usr/local/opt/php@$version/bin/php",
+        ];
+
+        foreach ($brewPaths as $path) {
+            if (file_exists($path) && $this->matchesVersion($path, $version)) {
+                return $path;
             }
         }
 
         return null;
     }
 
-    private function commandExists(string $command): bool
+    private function matchesVersion(string $phpBin, string $expectedVersion): bool
     {
-        $result = shell_exec(
-            "which " . escapeshellarg($command) . " 2>/dev/null",
-        );
-        return !empty($result);
-    }
-
-    private function checkDependencies(PackageManagers $manager): void
-    {
-        echo "Checking build dependencies...\n";
-
-        $suggestions = match ($manager) {
-            PackageManagers::Apt
-                => "sudo apt-get install build-essential libxml2-dev libssl-dev libcurl4-openssl-dev libsqlite3-dev",
-            PackageManagers::Dnf
-                => "sudo dnf groupinstall 'Development Tools' && sudo dnf install libxml2-devel openssl-devel curl-devel sqlite-devel",
-            PackageManagers::Brew
-                => "brew install autoconf automake libtool libiconv bison re2c libxml2 openssl",
-            PackageManagers::Pacman
-                => "sudo pacman -S base-devel libxml2 openssl curl sqlite",
-        };
-
-        echo "If compilation fails, install dependencies with:\n";
-        echo "  $suggestions\n\n";
-    }
-
-    private function downloadFile(string $url, string $destination): bool
-    {
-        $ch = curl_init($url);
-        $fp = fopen($destination, "w");
-
-        if ($fp === false) {
+        $output = shell_exec("$phpBin --version 2>/dev/null");
+        if ($output === null) {
             return false;
         }
 
-        curl_setopt($ch, CURLOPT_FILE, $fp);
-        curl_setopt($ch, CURLOPT_FOLLOWLOCATION, true);
-        curl_setopt($ch, CURLOPT_TIMEOUT, 300);
-
-        $result = curl_exec($ch);
-        $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
-
-        unset($ch);
-        fclose($fp);
-
-        if (!$result || $httpCode !== 200) {
-            unlink($destination);
-            return false;
+        if (preg_match('/^PHP (\d+\.\d+)/', trim($output), $matches)) {
+            return $matches[1] === $expectedVersion;
         }
 
-        return true;
+        return false;
     }
 
-    private function extractTarball(
-        string $tarballPath,
-        string $destination,
-    ): bool {
-        $command = sprintf(
-            "tar -xzf %s -C %s 2>&1",
-            escapeshellarg($tarballPath),
-            escapeshellarg($destination),
-        );
-
-        $output = [];
-        $returnCode = 0;
-        exec($command, $output, $returnCode);
-
-        return $returnCode === 0;
-    }
-
-	private function compilePHP(string $sourceDir, string $installDir): bool
-	{
-		$brewPrefix = trim(shell_exec("brew --prefix libiconv 2>/dev/null")) ?: "";
-
-		$env = "";
-		if ($brewPrefix) {
-			$env = sprintf(
-				'CPPFLAGS="-I%s/include" LDFLAGS="-L%s/lib" PKG_CONFIG_PATH="%s/lib/pkgconfig"',
-				$brewPrefix,
-				$brewPrefix,
-				$brewPrefix
-			);
-		}
-
-		$cpuCmd = PHP_OS_FAMILY === "Darwin"
-			? '$(sysctl -n hw.ncpu)'
-			: '$(nproc)';
-
-		$commands = [
-			"cd " . escapeshellarg($sourceDir),
-			"./buildconf --force",
-			"$env ./configure --prefix=" . escapeshellarg($installDir) .
-			($brewPrefix ? " --with-iconv=$brewPrefix" : "") .
-			" --enable-mbstring --with-curl --with-openssl --with-zlib",
-			"make -j$cpuCmd",
-			"make install",
-		];
-
-		$fullCommand = implode(" && ", $commands) . " 2>&1";
-
-		$output = [];
-		$returnCode = 0;
-		exec($fullCommand, $output, $returnCode);
-
-		if ($returnCode !== 0) {
-			echo "Compilation output:\n";
-			echo implode("\n", array_slice($output, -30)) . "\n";
-			return false;
-		}
-
-		return true;
-	}
-
-    private function executeCommand(string $command): void
+    private function suggestInstallCommands(string $version): void
     {
-        exec($command . " 2>&1", $output, $returnCode);
+        echo "\nInstallation suggestions:\n";
+
+        if (PHP_OS_FAMILY === 'Darwin') {
+            echo "  brew install php@$version\n";
+        } elseif (file_exists('/etc/debian_version')) {
+            echo "  sudo apt install php$version\n";
+        } elseif (file_exists('/etc/redhat-release')) {
+            echo "  sudo dnf install php$version\n";
+        } elseif (file_exists('/etc/arch-release')) {
+            echo "  sudo pacman -S php$version\n";
+        }
     }
 }
 
-$vm = new PHPVM();
-$vm->run($argv);
+(new PHPVM())->run($argv);
 
